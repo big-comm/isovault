@@ -72,6 +72,18 @@ class TestConstruction:
         with pytest.raises(ClientError):
             service.check_connection()
 
+    def test_check_connection_writes_and_removes_probe(self, service, client):
+        service.check_connection()
+        probe = client.put_object.call_args.kwargs["Key"]
+        client.delete_object.assert_called_once_with(Bucket="bucket", Key=probe)
+
+    def test_read_only_key_fails_check(self, service, client):
+        """Guards: regression: a key that can read but not write used to pass the connection test."""
+        client.put_object.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
+        with pytest.raises(ClientError, match="AccessDenied"):
+            service.check_connection()
+        client.delete_object.assert_not_called()
+
 
 class TestListFiles:
     def test_all_pages_are_read(self, service, client):

@@ -30,6 +30,10 @@ _CLIENT_CONFIG = Config(
 )
 
 
+# Fixed name: a probe left by an interrupted check is overwritten by the next one
+_WRITE_PROBE_KEY = ".isovault-write-test"
+
+
 def object_key(folder: str, file_name: str) -> str:
     """Build the S3 key for a file stored in one of the distro folders."""
     if folder == ROOT_FOLDER:
@@ -111,8 +115,14 @@ class S3Service:
         )
 
     def check_connection(self) -> None:
-        """Raise if the bucket is not reachable with the current credentials."""
+        """
+        Raise unless the bucket is reachable and the credentials can write and
+        delete in it. A read-only key passes head_bucket but fails every upload,
+        so the check stores and removes one empty object.
+        """
         self.s3_client.head_bucket(Bucket=self.bucket_name)
+        self.s3_client.put_object(Bucket=self.bucket_name, Key=_WRITE_PROBE_KEY, Body=b"")
+        self.s3_client.delete_object(Bucket=self.bucket_name, Key=_WRITE_PROBE_KEY)
 
     def list_files(self, folder: Optional[str] = None, include_index: bool = False) -> List[Dict]:
         """
