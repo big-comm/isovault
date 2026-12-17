@@ -72,7 +72,9 @@ class Transfer:
 
     def update(self, message: str, percent: float) -> None:
         self._row.set_subtitle(message)
-        self._progress.set_fraction(max(0.0, min(percent, 100.0)) / 100.0)
+        percent = max(0.0, min(percent, 100.0))
+        self._progress.set_fraction(percent / 100.0)
+        self._progress.set_text(f"{percent:.0f}%")
 
     def finish(self, summary: str, success: bool) -> None:
         self.finished = True
@@ -127,7 +129,7 @@ class TransfersPage(Gtk.Box):
         icon.add_css_class(f"transfer-{kind}")
         row.add_prefix(icon)
 
-        progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=140)
+        progress = Gtk.ProgressBar(show_text=True, valign=Gtk.Align.CENTER, width_request=140)
         done = Gtk.Image.new_from_icon_name("object-select-symbolic")
         done.add_css_class("success")
         failed = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")

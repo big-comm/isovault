@@ -47,6 +47,7 @@ class FakeS3:
 
     def __init__(self, s3_config, base_url="", folders=DEFAULT_FOLDERS):
         self.config = s3_config
+        self.bucket_name = s3_config.get("bucket_name", "")
         self.base_url = base_url
         self.folders = tuple(folders)
         self.files = [make_file("Gnome/a.iso"), make_file("b.iso")]
@@ -182,7 +183,8 @@ class TestOperations:
         idle(window)
 
         assert window.s3_service.uploaded == [("a.iso", "XFCE"), ("c.iso", "XFCE")]
-        assert window.toasts[-1] == "Upload complete: 2 successful, 1 failed"
+        assert window.toasts[-1].startswith("Upload complete: 2 successful, 1 failed: ")
+        assert "upload refused" in window.toasts[-1]  # the reason reaches the summary
         assert published == [window.s3_service]  # auto update index
         assert not window.progress_manager.is_visible
 
@@ -193,6 +195,44 @@ class TestOperations:
 
         assert "upload refused" in window.toasts[-1]
         assert published == []
+
+    def test_profile_switched_mid_upload_skips_follow_up(self, window, tmp_path, published):
+        """Guards: regression: the index of the new profile was published after an upload to the old one."""
+        release = threading.Event()
+        old_service = window.s3_service
+        old_service.upload_file = lambda path, folder, report=None: release.wait()
+        window._upload_files(self._files(tmp_path, "a.iso"), "XFCE")
+        window.s3_service = FakeS3({})  # the profile changed while the upload ran
+        release.set()
+        idle(window)
+
+        assert published == []
+
+    def test_same_bucket_follow_up_still_runs(self, window, tmp_path, published):
+        """Guards: regression: rotating the key of the same bucket mid-upload skipped the index update."""
+        release = threading.Event()
+        window.s3_service.upload_file = lambda path, folder, report=None: release.wait()
+        window._upload_files(self._files(tmp_path, "a.iso"), "XFCE")
+        replacement = FakeS3({"bucket_name": window.s3_service.bucket_name})
+        window.s3_service = replacement
+        release.set()
+        idle(window)
+
+        assert published == [replacement]
+
+    def test_progress_follows_bytes_not_file_count(self, window, tmp_path, monkeypatch):
+        """Guards: regression: a tiny checksum next to a huge image filled half of the bar."""
+        small, big = tmp_path / "a.md5", tmp_path / "b.iso"
+        small.write_bytes(b"\0" * 10)
+        big.write_bytes(b"\0" * 990)
+        seen = []
+        monkeypatch.setattr(window, "_set_progress", seen.append)
+
+        window._upload_files([str(small), str(big)], "XFCE")
+        idle(window)
+
+        # FakeS3 reports 50% then 100% per file: the 10-byte file is 1% of the whole
+        assert seen == [pytest.approx(0.5), pytest.approx(1.0), pytest.approx(50.5), pytest.approx(100.0)]
 
     def test_only_one_operation_at_a_time(self, window):
         release = threading.Event()
@@ -459,7 +499,7 @@ class TestBatchActions:
         idle(window)
 
         assert window.s3_service.deleted == ["Gnome/a.iso"]
-        assert window.toasts[-1] == "Delete complete: 1 successful, 1 failed"
+        assert window.toasts[-1].startswith("Delete complete: 1 successful, 1 failed: ")
         assert published == [window.s3_service]
 
     def test_copy_several_links(self, window, monkeypatch):
@@ -483,7 +523,7 @@ class TestBatchActions:
 
         assert (tmp_path / "a.iso").read_text() == "Gnome/a.iso"
         assert (tmp_path / "b.iso").read_text() == "keep me"  # never overwritten
-        assert window.toasts[-1] == "Download complete: 1 successful, 1 failed"
+        assert window.toasts[-1].startswith("Download complete: 1 successful, 1 failed: ")
 
     def test_download_single_uses_save_dialog(self, window, monkeypatch, tmp_path):
         target = tmp_path / "chosen.iso"

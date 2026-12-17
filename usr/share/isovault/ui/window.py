@@ -705,6 +705,7 @@ class ISOVaultWindow(Adw.ApplicationWindow):
                 summary=_("Upload complete: {completed} successful, {failed} failed"),
             ),
             on_finished=self._after_bucket_changed,
+            sizes=[os.path.getsize(path) for path in file_paths],
         )
 
     # Selected file actions
@@ -768,6 +769,7 @@ class ISOVaultWindow(Adw.ApplicationWindow):
                 summary=_("Download complete: {completed} successful, {failed} failed"),
             ),
             on_finished=None,
+            sizes=[item.size for item in items],
         )
 
     def on_delete_clicked(self, items: Optional[List[FileItem]] = None) -> None:
@@ -805,14 +807,22 @@ class ISOVaultWindow(Adw.ApplicationWindow):
         step: Callable[[int, Callable[[float], None]], None],
         text: "_BatchText",
         on_finished: Optional[Callable[[], None]],
+        sizes: Optional[List[int]] = None,
     ) -> None:
         """
         Run step(index, progress_callback) for each file in one worker thread.
+
+        sizes (bytes per file) makes the bar follow the bytes moved, so a tiny
+        checksum next to a 5 GB image doesn't fill half of it; without them
+        every file counts the same.
 
         A failing file doesn't stop the others; the result is summarized in a
         toast. on_finished runs if at least one file succeeded.
         """
         total = len(names)
+        service = self.s3_service
+        weights = [max(size, 1) for size in sizes] if sizes else [1] * total
+        weight_sum = sum(weights)
 
         def progress_message(index: int) -> str:
             if total == 1:
@@ -821,13 +831,15 @@ class ISOVaultWindow(Adw.ApplicationWindow):
 
         def work():
             failures = []
+            done_weight = 0
             for index, name in enumerate(names):
                 call_on_main(self._set_progress_message, progress_message(index))
                 try:
-                    step(index, self._progress_reporter(index * 100 / total, 100 / total))
+                    step(index, self._progress_reporter(done_weight * 100 / weight_sum, weights[index] * 100 / weight_sum))
                 except Exception as e:
                     logger.exception("%s failed", progress_message(index))
                     failures.append((name, str(e)))
+                done_weight += weights[index]
             return failures
 
         def done(failures):
@@ -837,11 +849,17 @@ class ISOVaultWindow(Adw.ApplicationWindow):
                 summary = text.failed_one.format(filename=failures[0][0]) + f": {failures[0][1]}"
             else:
                 summary = text.summary.format(completed=total - len(failures), failed=len(failures))
+                summary += f": {failures[0][1]}"  # the first reason; every one is in the log
             self._finish_transfer(summary, success=not failures)
-            if on_finished and len(failures) < total:
+            # The profile or bucket may have changed meanwhile: follow-ups belong to the bucket worked on
+            if on_finished and len(failures) < total and self._same_bucket(service):
                 on_finished()
 
         self._start_operation(kind, title, progress_message(0), work, done, text.failed_one.format(filename=names[0]))
+
+    def _same_bucket(self, service: Optional[S3Service]) -> bool:
+        """True while the connected service still points at the bucket of `service`."""
+        return bool(service and self.s3_service and self.s3_service.bucket_name == service.bucket_name)
 
     # Index pages
 
