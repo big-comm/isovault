@@ -47,6 +47,8 @@ class FakeS3:
 
     def __init__(self, s3_config, base_url="", folders=DEFAULT_FOLDERS):
         self.config = s3_config
+        self.bucket_name = s3_config.get("bucket_name", "")
+        self.endpoint_url = s3_config.get("endpoint_url", "")
         self.base_url = base_url
         self.folders = tuple(folders)
         self.files = [make_file("Gnome/a.iso"), make_file("b.iso")]
@@ -182,7 +184,8 @@ class TestOperations:
         idle(window)
 
         assert window.s3_service.uploaded == [("a.iso", "XFCE"), ("c.iso", "XFCE")]
-        assert window.toasts[-1] == "Upload complete: 2 successful, 1 failed"
+        assert window.toasts[-1].startswith("Upload complete: 2 successful, 1 failed: ")
+        assert "upload refused" in window.toasts[-1]  # the reason reaches the summary
         assert published == [window.s3_service]  # auto update index
         assert not window.progress_manager.is_visible
 
@@ -193,6 +196,63 @@ class TestOperations:
 
         assert "upload refused" in window.toasts[-1]
         assert published == []
+
+    def test_profile_switched_mid_upload_skips_follow_up(self, window, tmp_path, published):
+        """Guards: regression: the index of the new profile was published after an upload to the old one."""
+        release = threading.Event()
+        old_service = window.s3_service
+        old_service.upload_file = lambda path, folder, report=None: release.wait()
+        window._upload_files(self._files(tmp_path, "a.iso"), "XFCE")
+        window.s3_service = FakeS3({})  # the profile changed while the upload ran
+        release.set()
+        idle(window)
+
+        assert published == []
+
+    def test_same_bucket_follow_up_still_runs(self, window, tmp_path, published):
+        """Guards: regression: rotating the key of the same bucket mid-upload skipped the index update."""
+        release = threading.Event()
+        window.s3_service.upload_file = lambda path, folder, report=None: release.wait()
+        window._upload_files(self._files(tmp_path, "a.iso"), "XFCE")
+        replacement = FakeS3({"bucket_name": window.s3_service.bucket_name, "endpoint_url": window.s3_service.endpoint_url})
+        window.s3_service = replacement
+        release.set()
+        idle(window)
+
+        assert published == [replacement]
+
+    def test_same_bucket_name_on_another_endpoint_skips_follow_up(self, window, tmp_path, published):
+        """Guards: regression: a profile with an equal bucket name on another account got the follow-up."""
+        release = threading.Event()
+        window.s3_service.upload_file = lambda path, folder, report=None: release.wait()
+        window._upload_files(self._files(tmp_path, "a.iso"), "XFCE")
+        window.s3_service = FakeS3({"bucket_name": window.s3_service.bucket_name, "endpoint_url": "https://other"})
+        release.set()
+        idle(window)
+
+        assert published == []
+
+    def test_progress_follows_bytes_not_file_count(self, window, tmp_path, monkeypatch):
+        """Guards: regression: a tiny checksum next to a huge image filled half of the bar."""
+        small, big = tmp_path / "a.md5", tmp_path / "b.iso"
+        small.write_bytes(b"\0" * 10)
+        big.write_bytes(b"\0" * 990)
+        seen = []
+        monkeypatch.setattr(window, "_set_progress", seen.append)
+
+        window._upload_files([str(small), str(big)], "XFCE")
+        idle(window)
+
+        # FakeS3 reports 50% then 100% per file: the 10-byte file is 1% of the whole
+        assert seen == [pytest.approx(0.5), pytest.approx(1.0), pytest.approx(50.5), pytest.approx(100.0)]
+
+    def test_vanished_file_does_not_abort_the_batch(self, window, tmp_path):
+        """Guards: regression: a file removed before the upload started raised on the main loop and nothing ran."""
+        kept = self._files(tmp_path, "kept.iso")[0]
+        window._upload_files([str(tmp_path / "gone.iso"), kept], "XFCE")
+        idle(window)
+
+        assert ("kept.iso", "XFCE") in window.s3_service.uploaded
 
     def test_only_one_operation_at_a_time(self, window):
         release = threading.Event()
@@ -357,6 +417,81 @@ class TestSelection:
         assert file_names(window) == ["b.iso"]
 
 
+def visible_names(win):
+    model = win.file_list.sort_model
+    return [model.get_item(i).name for i in range(model.get_n_items())]
+
+
+class TestRootFolder:
+    def _show_root(self, window):
+        window.folder_dropdown.set_selected(DEFAULT_FOLDERS.index("Root") + 1)
+
+    def test_root_lists_folders_then_its_files(self, window):
+        self._show_root(window)
+        assert visible_names(window) == ["Cinnamon", "Gnome", "KDE", "XFCE", "b.iso"]
+        gnome = window.file_list.sort_model.get_item(1)
+        assert (gnome.is_folder, gnome.file_count, gnome.size) == (True, 1, 1024)
+        from ui.file_browser import display_name
+
+        assert display_name(gnome) == "Gnome · 1 file"
+        assert display_name(window.file_list.sort_model.get_item(2)) == "KDE · empty"
+        assert window.count_label.get_text() == "2 files"  # the root holds the whole bucket
+
+    def test_folder_entries_are_not_files(self, window):
+        self._show_root(window)
+        assert window.file_list.total_count == 2
+        assert window.file_list.visible_count == 1
+        assert [item.name for item in window.file_list.all_files()] == ["a.iso", "b.iso"]
+
+        window.file_list.select_all()
+        assert file_names(window) == ["b.iso"]
+        window.file_list.selection_model.select_all()  # Ctrl+A selects every row...
+        assert file_names(window) == ["b.iso"]  # ...but only files can be acted on
+
+    def test_delete_never_touches_folder_entries(self, window, settings):
+        settings.set("ui", "confirm_deletions", False)
+        self._show_root(window)
+        window.file_list.selection_model.select_all()
+        window.on_delete_clicked()
+        idle(window)
+        assert window.s3_service.deleted == ["b.iso"]
+
+    def test_opening_a_folder(self, window):
+        self._show_root(window)
+        window.file_list.list_view.emit("activate", 1)  # double click on "Gnome"
+        assert window.get_selected_folder() == "Gnome"
+        assert visible_names(window) == ["a.iso"]
+
+    def test_open_button_and_grid(self, window):
+        window.present()
+        self._show_root(window)
+        wait_until(lambda: any(isinstance(w, Gtk.Button) and w.get_visible() and w.has_css_class("row-menu-button")
+                               for w in _walk(window.file_list.list_view)))
+        button = next(w for w in _walk(window.file_list.list_view)
+                      if isinstance(w, Gtk.Button) and w.get_visible() and w.has_css_class("row-menu-button"))
+        button.emit("clicked")
+        assert window.get_selected_folder() in DEFAULT_FOLDERS
+
+        self._show_root(window)
+        window.view_toggle.set_active_name("grid")
+        wait_until(lambda: any(isinstance(w, Gtk.Label) and w.get_text().startswith("Gnome · ")
+                               for w in _walk(window.file_list.grid_view)))
+
+    def test_folder_outside_the_profile(self, window):
+        window.s3_service.files.append(make_file("Extra/e.iso"))
+        window.refresh_files()
+        wait_until(lambda: window.file_list.total_count == 3)
+        self._show_root(window)
+        assert "Extra" in visible_names(window)
+
+        window.open_folder("Extra")
+        assert visible_names(window) == ["e.iso"]
+        assert window.get_selected_folder() == "Extra"
+
+        window.folder_dropdown.set_selected(window._folders.index("Root") + 1)  # back to the root
+        assert "Extra" in visible_names(window)
+
+
 class TestBatchActions:
     def test_delete_several_without_confirmation(self, window, settings, published):
         settings.set("ui", "confirm_deletions", False)
@@ -388,7 +523,7 @@ class TestBatchActions:
         idle(window)
 
         assert window.s3_service.deleted == ["Gnome/a.iso"]
-        assert window.toasts[-1] == "Delete complete: 1 successful, 1 failed"
+        assert window.toasts[-1].startswith("Delete complete: 1 successful, 1 failed: ")
         assert published == [window.s3_service]
 
     def test_copy_several_links(self, window, monkeypatch):
@@ -412,7 +547,7 @@ class TestBatchActions:
 
         assert (tmp_path / "a.iso").read_text() == "Gnome/a.iso"
         assert (tmp_path / "b.iso").read_text() == "keep me"  # never overwritten
-        assert window.toasts[-1] == "Download complete: 1 successful, 1 failed"
+        assert window.toasts[-1].startswith("Download complete: 1 successful, 1 failed: ")
 
     def test_download_single_uses_save_dialog(self, window, monkeypatch, tmp_path):
         target = tmp_path / "chosen.iso"
@@ -571,6 +706,60 @@ class TestProfiles:
         idle(window)
         assert type(used[0]).__name__ == "BigLinuxHTMLGenerator"
         assert used[0].folders == ["Root", "KDE"]
+
+
+class TestMissingBucket:
+    def test_setup_page_says_what_is_missing(self, window, settings):
+        window.switch_profile("biglinux")  # no keys yet
+        assert window.setup_page.get_title() == "Connect to your storage"
+
+        settings.profiles["biglinux"].update(access_key="A", secret_key="S", bucket_name="")
+        window.settings_page.load_profile()  # the fields are the source of pending edits
+        window.switch_profile("biglinux")
+        assert window.page_stack.get_visible_child_name() == "setup"
+        assert window.setup_page.get_title() == "Choose the bucket"
+        assert "Find Buckets" in window.toasts[-1]
+
+    def test_open_settings_goes_to_profile_tab(self, window):
+        window.switch_profile("biglinux")
+        window.settings_page.view_stack.set_visible_child_name("general")
+        button = window.setup_page.get_child()
+        button.emit("clicked")
+        assert window.page_stack.get_visible_child_name() == "settings"
+        assert window.settings_page.view_stack.get_visible_child_name() == "profile"
+
+    def _page(self, settings, monkeypatch, buckets=(), error=None):
+        page = preferences_module.SettingsPage(settings, lambda _changed: None, lambda _id: None)
+        shown = []
+        monkeypatch.setattr(page, "_show_message", lambda heading, body, error=False: shown.append(heading))
+        monkeypatch.setattr(page, "_choose_bucket", lambda names: shown.append(list(names)))
+
+        def fake_list(config):
+            if error:
+                raise RuntimeError(error)
+            return list(buckets)
+
+        monkeypatch.setattr(preferences_module, "list_buckets", fake_list)
+        return page, shown
+
+    def test_find_buckets_offers_the_list(self, settings, monkeypatch):
+        page, shown = self._page(settings, monkeypatch, buckets=["isos-s3", "repo-s3"])
+        page.find_buckets_button.emit("clicked")
+        wait_until(lambda: shown)
+        assert shown == [["isos-s3", "repo-s3"]]
+        assert page.find_buckets_button.get_sensitive()
+
+    def test_find_buckets_explains_an_empty_list(self, settings, monkeypatch):
+        page, shown = self._page(settings, monkeypatch)
+        page.find_buckets_button.emit("clicked")
+        wait_until(lambda: shown)
+        assert shown == ["No bucket found"]
+
+    def test_find_buckets_needs_keys(self, tmp_path, monkeypatch):
+        empty = SettingsManager(str(tmp_path / "empty.conf"))
+        page, shown = self._page(empty, monkeypatch, buckets=["x"])
+        page.find_buckets_button.emit("clicked")
+        assert shown == ["Find Buckets"]
 
 
 class TestBehaviorSettings:

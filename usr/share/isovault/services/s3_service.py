@@ -30,6 +30,10 @@ _CLIENT_CONFIG = Config(
 )
 
 
+# Fixed name: a probe left by an interrupted check is overwritten by the next one
+_WRITE_PROBE_KEY = ".isovault-write-test"
+
+
 def object_key(folder: str, file_name: str) -> str:
     """Build the S3 key for a file stored in one of the distro folders."""
     if folder == ROOT_FOLDER:
@@ -60,6 +64,23 @@ class _ProgressTracker:
         self._callback(percent)
 
 
+def list_buckets(s3_config: Dict[str, str]) -> List[str]:
+    """
+    Buckets the credentials can list (no bucket name needed). Providers only
+    list buckets owned by the key's account, so buckets shared by another
+    account (e.g. through a bucket policy) don't appear here.
+    """
+    client = boto3.client(
+        "s3",
+        endpoint_url=s3_config["endpoint_url"],
+        aws_access_key_id=s3_config["access_key"],
+        aws_secret_access_key=s3_config["secret_key"],
+        region_name=s3_config.get("region_name") or None,
+        config=_CLIENT_CONFIG,
+    )
+    return sorted(bucket["Name"] for bucket in client.list_buckets().get("Buckets", []))
+
+
 class S3Service:
     """S3 operations on a single bucket"""
 
@@ -82,6 +103,7 @@ class S3Service:
             raise ValueError(f"Missing S3 configuration: {', '.join(missing)}")
 
         self.bucket_name = s3_config["bucket_name"]
+        self.endpoint_url = s3_config["endpoint_url"]
         self.folders = tuple(folders)
         self.base_url = base_url.rstrip("/")
         self.s3_client = boto3.client(
@@ -94,8 +116,14 @@ class S3Service:
         )
 
     def check_connection(self) -> None:
-        """Raise if the bucket is not reachable with the current credentials."""
+        """
+        Raise unless the bucket is reachable and the credentials can write and
+        delete in it. A read-only key passes head_bucket but fails every upload,
+        so the check stores and removes one empty object.
+        """
         self.s3_client.head_bucket(Bucket=self.bucket_name)
+        self.s3_client.put_object(Bucket=self.bucket_name, Key=_WRITE_PROBE_KEY, Body=b"")
+        self.s3_client.delete_object(Bucket=self.bucket_name, Key=_WRITE_PROBE_KEY)
 
     def list_files(self, folder: Optional[str] = None, include_index: bool = False) -> List[Dict]:
         """
@@ -120,7 +148,7 @@ class S3Service:
                     continue
 
                 name = key.rsplit("/", 1)[-1]
-                if not include_index and name.lower() == INDEX_FILE:
+                if name == _WRITE_PROBE_KEY or (not include_index and name.lower() == INDEX_FILE):
                     continue
 
                 files.append(

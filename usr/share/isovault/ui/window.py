@@ -15,7 +15,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
-from config import APP_ICON, APP_NAME, REFRESH_DELAY_MS, TOAST_TIMEOUT  # noqa: E402
+from config import APP_ICON, APP_NAME, REFRESH_DELAY_MS, ROOT_FOLDER, TOAST_TIMEOUT  # noqa: E402
 from models import FileItem, SettingsManager  # noqa: E402
 from services import FileValidator, S3Service, create_html_generator, publish_indexes  # noqa: E402
 from utils.helpers import format_file_size  # noqa: E402
@@ -39,6 +39,14 @@ class _BatchText(NamedTuple):
     done_all: str  # {total}
     failed_one: str  # {filename}
     summary: str  # {completed} {failed}
+
+
+def _size_or_zero(path: str) -> int:
+    """A file that vanished since it was chosen fails in its own upload, not in the batch setup."""
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
 
 
 def call_on_main(func: Callable, *args: Any) -> None:
@@ -242,17 +250,13 @@ class ISOVaultWindow(Adw.ApplicationWindow):
         self.settings_page = SettingsPage(self.settings_manager, self._on_settings_changed, self.switch_profile)
         self.page_stack.add_named(self.settings_page, "settings")
 
-        setup = Adw.StatusPage(
-            icon_name="network-server-symbolic",
-            title=_("Connect to your storage"),
-            description=_("Please configure S3 credentials in Preferences"),
-        )
-        open_preferences = Gtk.Button(label=_("Open Preferences"), halign=Gtk.Align.CENTER)
-        open_preferences.add_css_class("pill")
-        open_preferences.add_css_class("suggested-action")
-        open_preferences.connect("clicked", lambda _b: self.activate_action("win.preferences", None))
-        setup.set_child(open_preferences)
-        self.page_stack.add_named(setup, "setup")
+        self.setup_page = Adw.StatusPage(icon_name="network-server-symbolic")
+        open_settings = Gtk.Button(label=_("Open Settings"), halign=Gtk.Align.CENTER)
+        open_settings.add_css_class("pill")
+        open_settings.add_css_class("suggested-action")
+        open_settings.connect("clicked", lambda _b: self.show_page("settings", settings_tab="profile"))
+        self.setup_page.set_child(open_settings)
+        self.page_stack.add_named(self.setup_page, "setup")
 
         content = Gtk.Box()
         content.add_css_class("app-content")
@@ -282,7 +286,9 @@ class ISOVaultWindow(Adw.ApplicationWindow):
         self.refresh_spinner = Adw.Spinner(visible=False, valign=Gtk.Align.CENTER)
         header.append(self.refresh_spinner)
 
-        self.file_list = FileBrowser(on_selection_changed=lambda _count: self._update_sensitivity())
+        self.file_list = FileBrowser(
+            on_selection_changed=lambda _count: self._update_sensitivity(), on_open_folder=self.open_folder
+        )
 
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         page.add_css_class("app-page")
@@ -416,9 +422,10 @@ class ISOVaultWindow(Adw.ApplicationWindow):
         self._set_files([])
 
         if not self.settings_manager.has_s3_credentials():
+            message = self._update_setup_page()
             if self._current_page() == "files":
                 self.show_page("files")
-            self.show_toast(_("Please configure S3 credentials in Preferences"))
+            self.show_toast(message)
             self._update_sensitivity()
             return
 
@@ -437,10 +444,29 @@ class ISOVaultWindow(Adw.ApplicationWindow):
         self._update_sensitivity()
         self.refresh_files()
 
+    def _update_setup_page(self) -> str:
+        """Tell exactly what the active profile is missing; returns the description."""
+        missing = self.settings_manager.missing_connection_fields()
+        if "access_key" in missing or "secret_key" in missing:
+            title = _("Connect to your storage")
+            description = _("Enter the access key and secret key of this profile in Settings.")
+        elif "bucket_name" in missing:
+            title = _("Choose the bucket")
+            description = _(
+                "The keys are set, but this profile has no bucket. Enter its name in Settings or use "
+                "“Find Buckets”."
+            )
+        else:
+            title = _("Connect to your storage")
+            description = _("Enter the endpoint URL of this profile in Settings.")
+        self.setup_page.set_title(title)
+        self.setup_page.set_description(description)
+        return description
+
     def _set_files(self, files: List[dict]) -> None:
-        self.file_list.set_files(files)
-        everything = self.file_list.all_files()
         folders = self.settings_manager.folders()
+        self.file_list.set_files(files, folders)
+        everything = self.file_list.all_files()
         self.storage_card.update(everything, folders)
         self.statistics_page.update(everything, folders)
         self._update_counts()
@@ -490,7 +516,8 @@ class ISOVaultWindow(Adw.ApplicationWindow):
         badge.set_text(str(total))
         badge.set_visible(total > 0)
 
-        if visible == total:
+        # The root holds every folder, so its view counts the whole bucket
+        if visible == total or (self.get_selected_folder() == ROOT_FOLDER and not self.search_entry.get_text()):
             self.count_label.set_text(self._files_status_text(total, None))
         else:
             self.count_label.set_text(
@@ -528,6 +555,13 @@ class ISOVaultWindow(Adw.ApplicationWindow):
         """Folder chosen in the filter (None = all folders)."""
         selected = self.folder_dropdown.get_selected()
         return self._folders[selected - 1] if 0 < selected <= len(self._folders) else None
+
+    def open_folder(self, folder: str) -> None:
+        """Show one folder (used by the folder entries of the root view)."""
+        if folder not in self._folders:  # found in the bucket but not listed in the profile
+            self._folders.append(folder)
+            self._folder_model.append(folder)
+        self.folder_dropdown.set_selected(self._folders.index(folder) + 1)
 
     def _on_folder_changed(self) -> None:
         self.file_list.set_folder(self.get_selected_folder())
@@ -678,6 +712,7 @@ class ISOVaultWindow(Adw.ApplicationWindow):
                 summary=_("Upload complete: {completed} successful, {failed} failed"),
             ),
             on_finished=self._after_bucket_changed,
+            sizes=[_size_or_zero(path) for path in file_paths],
         )
 
     # Selected file actions
@@ -741,6 +776,7 @@ class ISOVaultWindow(Adw.ApplicationWindow):
                 summary=_("Download complete: {completed} successful, {failed} failed"),
             ),
             on_finished=None,
+            sizes=[item.size for item in items],
         )
 
     def on_delete_clicked(self, items: Optional[List[FileItem]] = None) -> None:
@@ -778,14 +814,22 @@ class ISOVaultWindow(Adw.ApplicationWindow):
         step: Callable[[int, Callable[[float], None]], None],
         text: "_BatchText",
         on_finished: Optional[Callable[[], None]],
+        sizes: Optional[List[int]] = None,
     ) -> None:
         """
         Run step(index, progress_callback) for each file in one worker thread.
+
+        sizes (bytes per file) makes the bar follow the bytes moved, so a tiny
+        checksum next to a 5 GB image doesn't fill half of it; without them
+        every file counts the same.
 
         A failing file doesn't stop the others; the result is summarized in a
         toast. on_finished runs if at least one file succeeded.
         """
         total = len(names)
+        service = self.s3_service
+        weights = [max(size, 1) for size in sizes] if sizes else [1] * total
+        weight_sum = sum(weights)
 
         def progress_message(index: int) -> str:
             if total == 1:
@@ -794,13 +838,15 @@ class ISOVaultWindow(Adw.ApplicationWindow):
 
         def work():
             failures = []
+            done_weight = 0
             for index, name in enumerate(names):
                 call_on_main(self._set_progress_message, progress_message(index))
                 try:
-                    step(index, self._progress_reporter(index * 100 / total, 100 / total))
+                    step(index, self._progress_reporter(done_weight * 100 / weight_sum, weights[index] * 100 / weight_sum))
                 except Exception as e:
                     logger.exception("%s failed", progress_message(index))
                     failures.append((name, str(e)))
+                done_weight += weights[index]
             return failures
 
         def done(failures):
@@ -810,11 +856,22 @@ class ISOVaultWindow(Adw.ApplicationWindow):
                 summary = text.failed_one.format(filename=failures[0][0]) + f": {failures[0][1]}"
             else:
                 summary = text.summary.format(completed=total - len(failures), failed=len(failures))
+                summary += f": {failures[0][1]}"  # the first reason; every one is in the log
             self._finish_transfer(summary, success=not failures)
-            if on_finished and len(failures) < total:
+            # The profile or bucket may have changed meanwhile: follow-ups belong to the bucket worked on
+            if on_finished and len(failures) < total and self._same_bucket(service):
                 on_finished()
 
         self._start_operation(kind, title, progress_message(0), work, done, text.failed_one.format(filename=names[0]))
+
+    def _same_bucket(self, service: Optional[S3Service]) -> bool:
+        """True while the connected service still points at the bucket of `service`."""
+        current = self.s3_service
+        return bool(
+            service
+            and current
+            and (current.endpoint_url, current.bucket_name) == (service.endpoint_url, service.bucket_name)
+        )
 
     # Index pages
 
@@ -829,18 +886,16 @@ class ISOVaultWindow(Adw.ApplicationWindow):
             # Automatic updates are logged quietly; only a manual one gets a toast
             self._finish_transfer(_("Index files updated!"), success=True, toast=manual)
 
+        generator = create_html_generator(
+            self.settings_manager.profile["page_style"],
+            service.get_public_url,
+            folders=self.settings_manager.folders(),
+        )
         self._start_operation(
             "index",
             _("Public index update"),
             _("Updating index files..."),
-            lambda: publish_indexes(
-                service,
-                create_html_generator(
-                    self.settings_manager.profile["page_style"],
-                    service.get_public_url,
-                    folders=self.settings_manager.folders(),
-                ),
-            ),
+            lambda: publish_indexes(service, generator),
             done,
             _("Failed to update index files"),
         )

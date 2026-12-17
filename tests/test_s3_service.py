@@ -72,6 +72,18 @@ class TestConstruction:
         with pytest.raises(ClientError):
             service.check_connection()
 
+    def test_check_connection_writes_and_removes_probe(self, service, client):
+        service.check_connection()
+        probe = client.put_object.call_args.kwargs["Key"]
+        client.delete_object.assert_called_once_with(Bucket="bucket", Key=probe)
+
+    def test_read_only_key_fails_check(self, service, client):
+        """Guards: regression: a key that can read but not write used to pass the connection test."""
+        client.put_object.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
+        with pytest.raises(ClientError, match="AccessDenied"):
+            service.check_connection()
+        client.delete_object.assert_not_called()
+
 
 class TestListFiles:
     def test_all_pages_are_read(self, service, client):
@@ -112,6 +124,10 @@ class TestListFiles:
         assert [f["name"] for f in service.list_files()] == ["a.iso"]
         set_pages(client, page("index.html", "Gnome/a.iso"))
         assert len(service.list_files(include_index=True)) == 2
+
+    def test_leftover_write_probe_hidden(self, service, client):
+        set_pages(client, page(".isovault-write-test", "a.iso"))
+        assert [f["name"] for f in service.list_files(include_index=True)] == ["a.iso"]
 
     def test_empty_bucket(self, service, client):
         set_pages(client, {})
@@ -233,3 +249,19 @@ class TestPublicUrl:
 
     def test_fallback_without_base_url(self, client):
         assert S3Service(S3_CONFIG).get_public_url("a.iso") == "https://bucket/a.iso"
+
+
+class TestListBuckets:
+    def test_lists_names_without_a_bucket(self):
+        from services.s3_service import list_buckets
+
+        with patch("services.s3_service.boto3.client") as factory:
+            factory.return_value.list_buckets.return_value = {"Buckets": [{"Name": "b"}, {"Name": "a"}]}
+            assert list_buckets({**S3_CONFIG, "bucket_name": ""}) == ["a", "b"]
+
+    def test_provider_that_lists_nothing(self):
+        from services.s3_service import list_buckets
+
+        with patch("services.s3_service.boto3.client") as factory:
+            factory.return_value.list_buckets.return_value = {"Buckets": []}
+            assert list_buckets(S3_CONFIG) == []
