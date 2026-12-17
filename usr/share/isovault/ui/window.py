@@ -41,6 +41,14 @@ class _BatchText(NamedTuple):
     summary: str  # {completed} {failed}
 
 
+def _size_or_zero(path: str) -> int:
+    """A file that vanished since it was chosen fails in its own upload, not in the batch setup."""
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
 def call_on_main(func: Callable, *args: Any) -> None:
     """Run func(*args) once on the GTK main loop (safe from any thread)."""
 
@@ -550,11 +558,10 @@ class ISOVaultWindow(Adw.ApplicationWindow):
 
     def open_folder(self, folder: str) -> None:
         """Show one folder (used by the folder entries of the root view)."""
-        if folder in self._folders:
-            self.folder_dropdown.set_selected(self._folders.index(folder) + 1)
-        else:  # a folder found in the bucket but not listed in the profile
-            self.file_list.set_folder(folder)
-            self._update_counts()
+        if folder not in self._folders:  # found in the bucket but not listed in the profile
+            self._folders.append(folder)
+            self._folder_model.append(folder)
+        self.folder_dropdown.set_selected(self._folders.index(folder) + 1)
 
     def _on_folder_changed(self) -> None:
         self.file_list.set_folder(self.get_selected_folder())
@@ -705,7 +712,7 @@ class ISOVaultWindow(Adw.ApplicationWindow):
                 summary=_("Upload complete: {completed} successful, {failed} failed"),
             ),
             on_finished=self._after_bucket_changed,
-            sizes=[os.path.getsize(path) for path in file_paths],
+            sizes=[_size_or_zero(path) for path in file_paths],
         )
 
     # Selected file actions

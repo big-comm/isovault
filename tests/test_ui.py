@@ -246,6 +246,14 @@ class TestOperations:
         # FakeS3 reports 50% then 100% per file: the 10-byte file is 1% of the whole
         assert seen == [pytest.approx(0.5), pytest.approx(1.0), pytest.approx(50.5), pytest.approx(100.0)]
 
+    def test_vanished_file_does_not_abort_the_batch(self, window, tmp_path):
+        """Guards: regression: a file removed before the upload started raised on the main loop and nothing ran."""
+        kept = self._files(tmp_path, "kept.iso")[0]
+        window._upload_files([str(tmp_path / "gone.iso"), kept], "XFCE")
+        idle(window)
+
+        assert ("kept.iso", "XFCE") in window.s3_service.uploaded
+
     def test_only_one_operation_at_a_time(self, window):
         release = threading.Event()
         window._start_operation("upload", "busy", "busy", release.wait, lambda _r: None, "error")
@@ -478,6 +486,10 @@ class TestRootFolder:
 
         window.open_folder("Extra")
         assert visible_names(window) == ["e.iso"]
+        assert window.get_selected_folder() == "Extra"
+
+        window.folder_dropdown.set_selected(window._folders.index("Root") + 1)  # back to the root
+        assert "Extra" in visible_names(window)
 
 
 class TestBatchActions:
