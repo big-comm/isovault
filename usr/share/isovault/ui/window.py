@@ -859,7 +859,12 @@ class ISOVaultWindow(Adw.ApplicationWindow):
 
     def _same_bucket(self, service: Optional[S3Service]) -> bool:
         """True while the connected service still points at the bucket of `service`."""
-        return bool(service and self.s3_service and self.s3_service.bucket_name == service.bucket_name)
+        current = self.s3_service
+        return bool(
+            service
+            and current
+            and (current.endpoint_url, current.bucket_name) == (service.endpoint_url, service.bucket_name)
+        )
 
     # Index pages
 
@@ -874,18 +879,16 @@ class ISOVaultWindow(Adw.ApplicationWindow):
             # Automatic updates are logged quietly; only a manual one gets a toast
             self._finish_transfer(_("Index files updated!"), success=True, toast=manual)
 
+        generator = create_html_generator(
+            self.settings_manager.profile["page_style"],
+            service.get_public_url,
+            folders=self.settings_manager.folders(),
+        )
         self._start_operation(
             "index",
             _("Public index update"),
             _("Updating index files..."),
-            lambda: publish_indexes(
-                service,
-                create_html_generator(
-                    self.settings_manager.profile["page_style"],
-                    service.get_public_url,
-                    folders=self.settings_manager.folders(),
-                ),
-            ),
+            lambda: publish_indexes(service, generator),
             done,
             _("Failed to update index files"),
         )

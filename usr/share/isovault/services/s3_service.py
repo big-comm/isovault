@@ -103,6 +103,7 @@ class S3Service:
             raise ValueError(f"Missing S3 configuration: {', '.join(missing)}")
 
         self.bucket_name = s3_config["bucket_name"]
+        self.endpoint_url = s3_config["endpoint_url"]
         self.folders = tuple(folders)
         self.base_url = base_url.rstrip("/")
         self.s3_client = boto3.client(
@@ -147,7 +148,7 @@ class S3Service:
                     continue
 
                 name = key.rsplit("/", 1)[-1]
-                if not include_index and name.lower() == INDEX_FILE:
+                if name == _WRITE_PROBE_KEY or (not include_index and name.lower() == INDEX_FILE):
                     continue
 
                 files.append(

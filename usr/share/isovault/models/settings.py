@@ -276,8 +276,7 @@ class SettingsManager:
 
     def has_s3_credentials(self) -> bool:
         """True when the active profile has every value needed to connect."""
-        s3 = self.get_s3_config()
-        return all(s3[key] for key in ("access_key", "secret_key", "endpoint_url", "bucket_name"))
+        return not self.missing_connection_fields()
 
     # Internals
 

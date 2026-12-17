@@ -125,6 +125,10 @@ class TestListFiles:
         set_pages(client, page("index.html", "Gnome/a.iso"))
         assert len(service.list_files(include_index=True)) == 2
 
+    def test_leftover_write_probe_hidden(self, service, client):
+        set_pages(client, page(".isovault-write-test", "a.iso"))
+        assert [f["name"] for f in service.list_files(include_index=True)] == ["a.iso"]
+
     def test_empty_bucket(self, service, client):
         set_pages(client, {})
         assert service.list_files() == []

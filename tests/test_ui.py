@@ -48,6 +48,7 @@ class FakeS3:
     def __init__(self, s3_config, base_url="", folders=DEFAULT_FOLDERS):
         self.config = s3_config
         self.bucket_name = s3_config.get("bucket_name", "")
+        self.endpoint_url = s3_config.get("endpoint_url", "")
         self.base_url = base_url
         self.folders = tuple(folders)
         self.files = [make_file("Gnome/a.iso"), make_file("b.iso")]
@@ -213,12 +214,23 @@ class TestOperations:
         release = threading.Event()
         window.s3_service.upload_file = lambda path, folder, report=None: release.wait()
         window._upload_files(self._files(tmp_path, "a.iso"), "XFCE")
-        replacement = FakeS3({"bucket_name": window.s3_service.bucket_name})
+        replacement = FakeS3({"bucket_name": window.s3_service.bucket_name, "endpoint_url": window.s3_service.endpoint_url})
         window.s3_service = replacement
         release.set()
         idle(window)
 
         assert published == [replacement]
+
+    def test_same_bucket_name_on_another_endpoint_skips_follow_up(self, window, tmp_path, published):
+        """Guards: regression: a profile with an equal bucket name on another account got the follow-up."""
+        release = threading.Event()
+        window.s3_service.upload_file = lambda path, folder, report=None: release.wait()
+        window._upload_files(self._files(tmp_path, "a.iso"), "XFCE")
+        window.s3_service = FakeS3({"bucket_name": window.s3_service.bucket_name, "endpoint_url": "https://other"})
+        release.set()
+        idle(window)
+
+        assert published == []
 
     def test_progress_follows_bytes_not_file_count(self, window, tmp_path, monkeypatch):
         """Guards: regression: a tiny checksum next to a huge image filled half of the bar."""
